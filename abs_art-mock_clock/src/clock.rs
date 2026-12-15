@@ -38,7 +38,7 @@ use crate::{
 /// 2. [`try_advance_to_next`](Self::try_advance_to_next) 在没有「尚未到期的定时器」时
 ///    返回 `false`——[`crate::Supervisor`] 依赖这个信号判定真死锁；
 /// 3. [`is_frozen`](Self::is_frozen) 为 `true` 时，[`crate::Supervisor`] 不自动推进。
-pub trait ManualClockApi: abs_art::TrMockClock + Clone + Unpin + 'static {
+pub trait ManualClockApi: abs_art::TrMockClock + Clone + Unpin {
     /// 本时钟产出的 delay future（即 `TrDelay::Delay`）。
     type Delay: Future<Output = ()>;
 
@@ -300,7 +300,7 @@ impl<I: MockInstant, A: AllocatorClone> TrClock for ManualClock<I, A> {
     }
 }
 
-impl<I: MockInstant, A: AllocatorClone + 'static> TrMockClock for ManualClock<I, A> {
+impl<I: MockInstant, A: AllocatorClone> TrMockClock for ManualClock<I, A> {
     type Advance<'a>
         = MockAdvance<ManualClock<I, A>>
     where
@@ -331,7 +331,7 @@ impl<I: MockInstant, A: AllocatorClone + 'static> TrMockClock for ManualClock<I,
     }
 }
 
-impl<I: MockInstant, A: AllocatorClone + 'static> ManualClockApi for ManualClock<I, A> {
+impl<I: MockInstant, A: AllocatorClone> ManualClockApi for ManualClock<I, A> {
     type Delay = MockDelay<I, A>;
     type Interval = MockInterval<I, A>;
 
@@ -646,5 +646,21 @@ mod tests {
             alloc.count_() > after_construct,
             "到期表扩容应当使用传入的 A，而不是 Global"
         );
+    }
+
+    /// 目的：验证借用型分配器（非 `'static` 的 `&A`）也能作为 `A` 使用。
+    ///
+    /// 手段：在局部变量上创建 `CountingAlloc_`，用 `&alloc` 构造 `ManualClock`，
+    /// 再通过 `ManualClockApi` 推进时钟。
+    ///
+    /// 判断：`ManualClockApi` 的 `advance_by` 可用且分配计数增长；若保留了不必要的
+    /// `'static` 约束，这个测试无法编译。
+    #[test]
+    fn manual_clock_accepts_borrowed_allocator_() {
+        let alloc = CountingAlloc_::new_();
+        let clock = ManualClock::<MillisInstant, _>::with_instant_in(&alloc);
+        clock.advance_by(Duration::from_millis(1));
+        assert_eq!(clock.now().as_millis(), 1);
+        assert!(alloc.count_() >= 1, "共享外壳分配应当经过借用的分配器");
     }
 }
