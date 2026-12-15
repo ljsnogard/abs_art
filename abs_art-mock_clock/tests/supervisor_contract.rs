@@ -14,7 +14,7 @@ use core::{
 };
 
 use abs_art::TrClock;
-use abs_art_mock_clock::{ManualClock, ManualClockApi, Supervisor};
+use abs_art_mock_clock::{ManualClock, ManualClockApi, MockInstant, Supervisor};
 
 /// 让出一次执行权：自唤醒一次后返回 `Pending`。
 async fn yield_once_() {
@@ -60,7 +60,7 @@ fn spin_with_tick_(tick_value: bool) -> u64 {
                 let _ = Future::poll(delay.as_mut(), &mut cx);
                 yield_once_().await;
             }
-            clock_in_body.now().get()
+            clock_in_body.now().as_millis()
         },
         clock.clone(),
         move || tick_value,

@@ -53,13 +53,18 @@
 //! `E0117`（实测）。因此 [`Supervisor`] 收一个 `Fn() -> bool` 闭包；tokio 没有可用的
 //! tick 钩子，传一个恒为 `false` 的闭包即可（它的 `block_on` 自己会驱动任务）。
 //!
+//! # 精度与分配器
+//!
+//! 默认时刻类型是保留纳秒精度的 [`NanosInstant`]；显式使用 [`MillisInstant`] 时保留
+//! 毫秒语义。分配器 `A: AllocatorClone`（默认 `Global`）贯穿 `Arc`、`Vec` 与驱动/推进
+//! 内部使用的 `Box`；传入方式见 [`ManualClock::new_in`] / [`ManualClock::with_instant_in`]。
+//!
 //! # 平台
 //!
 //! 本 crate 是 **`no_std`** 的：只用 `core` + `alloc`（`alloc::sync::Arc` 共享时钟、
-//! `alloc::vec::Vec` 存到期表）。共享外壳与到期表支持传入 `A: AllocatorClone`
-//! （默认 `Global`；用 `ManualClock::new_in` / `with_instant_in` 指定），互斥用同仓库的
-//! [`atomic_sync`]（`no_std` 的 `SpinningMutexOwned`）而不是自己造锁。模拟时钟只依赖
-//! `abs_art` 与 `atomic_sync`；
+//! `alloc::vec::Vec` 存到期表）。共享外壳、到期表与内部 `Box` 支持传入
+//! `A: AllocatorClone`（默认 `Global`），互斥用同仓库的 [`atomic_sync`]（`no_std` 的
+//! `SpinningMutexOwned`）而不是自己造锁。模拟时钟只依赖 `abs_art` 与 `atomic_sync`；
 //! 运行时是否实质上依赖 std，与本 crate 无关——三个后端各自按需选用本 crate 即可。
 
 #![no_std]
@@ -88,4 +93,4 @@ pub use clock::{ManualClock, ManualClockApi};
 pub use decorator::ManualTime;
 pub use delay::{MockDelay, MockInterval};
 pub use driver::Supervisor;
-pub use instant::{MillisInstant, MockInstant};
+pub use instant::{MillisInstant, MockInstant, NanosInstant};

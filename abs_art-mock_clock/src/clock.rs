@@ -11,7 +11,7 @@ use atomic_sync::mutex::preemptive::SpinningMutexOwned;
 use crate::{
     advance::MockAdvance,
     delay::{MockDelay, MockInterval},
-    instant::{MillisInstant, MockInstant},
+    instant::{MockInstant, NanosInstant},
 };
 
 /// 手动时钟的**机制**接口——扩展点。
@@ -85,19 +85,20 @@ pub trait ManualClockApi: abs_art::TrMockClock + Clone + Unpin {
 
 /// 手动时钟的内部状态。
 struct Inner_<I: MockInstant, A: AllocatorClone> {
-    /// 当前时刻（毫秒刻度）。
-    now_millis: u64,
+    /// 当前时刻（纳秒刻度）。
+    now_nanos: u128,
     /// 冻结标志：为真时驱动不自动推进。
     frozen: bool,
-    /// 到期唤醒表：`(截止毫秒, waker)`。
-    timers: Vec<(u64, Waker), A>,
+    /// 到期唤醒表：`(截止纳秒, waker)`。
+    timers: Vec<(u128, Waker), A>,
     /// 只是把时刻类型带进类型参数里（`fn() -> I` 保证不引入 Send/Sync 约束）。
     marker_: PhantomData<fn() -> I>,
 }
 
-/// 手动时钟：毫秒刻度，`Arc<Mutex<_>>` 共享，可跨线程使用。
+/// 手动时钟：纳秒刻度，`Arc<Mutex<_>>` 共享，可跨线程使用。
 ///
-/// 时刻类型默认为 [`MillisInstant`]，也可以换成自己实现的 [`MockInstant`]。
+/// 时刻类型默认为 [`NanosInstant`]（保留纳秒精度），也可以换成自己实现的
+/// [`MockInstant`]；显式使用 [`MillisInstant`](crate::MillisInstant) 时保留毫秒语义。
 ///
 /// 分配器由 `A` 指定，默认 [`Global`]；它同时用于共享状态外壳（`Arc`）与到期表
 /// （`Vec`）。需要受控分配时用
@@ -114,7 +115,7 @@ struct Inner_<I: MockInstant, A: AllocatorClone> {
 /// clock.advance_by(Duration::from_secs(3));
 /// assert_eq!(clock.now().as_millis(), 3_000);
 /// ```
-pub struct ManualClock<I: MockInstant = MillisInstant, A: AllocatorClone = Global> {
+pub struct ManualClock<I: MockInstant = NanosInstant, A: AllocatorClone = Global> {
     inner_: Arc<SpinningMutexOwned<Inner_<I, A>>, A>,
 }
 
@@ -136,7 +137,7 @@ impl<I: MockInstant, A: AllocatorClone> fmt::Debug for ManualClock<I, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.with_(|inner| {
             f.debug_struct("ManualClock")
-                .field("now_millis", &inner.now_millis)
+                .field("now_nanos", &inner.now_nanos)
                 .field("frozen", &inner.frozen)
                 .field("timers", &inner.timers.len())
                 .finish()
@@ -144,8 +145,8 @@ impl<I: MockInstant, A: AllocatorClone> fmt::Debug for ManualClock<I, A> {
     }
 }
 
-impl ManualClock<MillisInstant> {
-    /// 造一个毫秒刻度的手动时钟（最常用）。
+impl ManualClock<NanosInstant> {
+    /// 造一个纳秒刻度的手动时钟（默认时刻类型，最常用）。
     ///
     /// 刻意**只**实现在默认时刻类型上：写 `ManualClock::new()` 时不需要任何类型
     /// 标注（泛型构造在表达式位置会要求标注，这个家族已经吃过一次这个亏）。
@@ -155,8 +156,8 @@ impl ManualClock<MillisInstant> {
     }
 }
 
-impl<A: AllocatorClone> ManualClock<MillisInstant, A> {
-    /// 用给定的分配器造一个毫秒刻度（默认 `MillisInstant`）的手动时钟。
+impl<A: AllocatorClone> ManualClock<NanosInstant, A> {
+    /// 用给定的分配器造一个纳秒刻度（默认 `NanosInstant`）的手动时钟。
     #[must_use]
     pub fn new_in(alloc: A) -> Self {
         Self::with_instant_in(alloc)
@@ -179,7 +180,7 @@ impl<I: MockInstant, A: AllocatorClone> ManualClock<I, A> {
         Self {
             inner_: Arc::new_in(
                 SpinningMutexOwned::new_owned(Inner_ {
-                    now_millis: 0,
+                    now_nanos: 0,
                     frozen: false,
                     timers: Vec::new_in(timers_alloc),
                     marker_: PhantomData,
@@ -211,9 +212,9 @@ impl<I: MockInstant, A: AllocatorClone> ManualClock<I, A> {
         f(&mut guard)
     }
 
-    /// 当前时刻的毫秒刻度（内部用）。
-    pub(crate) fn now_millis_(&self) -> u64 {
-        self.with_(|inner| inner.now_millis)
+    /// 当前时刻的纳秒刻度（内部用）。
+    pub(crate) fn now_nanos_(&self) -> u128 {
+        self.with_(|inner| inner.now_nanos)
     }
 
     /// 若 `now >= deadline` 返回 `true`（不登记）；否则在提供 waker 时登记并返回 `false`。
@@ -223,15 +224,15 @@ impl<I: MockInstant, A: AllocatorClone> ManualClock<I, A> {
     /// 锁外完成，锁内只做内存操作。
     pub(crate) fn is_elapsed_or_register_(
         &self,
-        deadline_millis: u64,
+        deadline_nanos: u128,
         waker: Option<Waker>,
     ) -> bool {
         self.with_(|inner| {
-            if inner.now_millis >= deadline_millis {
+            if inner.now_nanos >= deadline_nanos {
                 true
             } else {
                 if let Some(waker) = waker {
-                    inner.timers.push((deadline_millis, waker));
+                    inner.timers.push((deadline_nanos, waker));
                 }
                 false
             }
@@ -240,21 +241,21 @@ impl<I: MockInstant, A: AllocatorClone> ManualClock<I, A> {
 
     /// 无条件登记一个到期 waker（仅测试里构造「已到期表项」时使用）。
     #[cfg(test)]
-    pub(crate) fn register_(&self, deadline_millis: u64, waker: Waker) {
-        self.with_(|inner| inner.timers.push((deadline_millis, waker)));
+    pub(crate) fn register_(&self, deadline_nanos: u128, waker: Waker) {
+        self.with_(|inner| inner.timers.push((deadline_nanos, waker)));
     }
 
     /// 推进到下一个到期时刻并**在锁外**唤醒到期任务。
     fn jump_to_next_(&self) -> bool {
         let due = self.with_(|inner| {
-            let now = inner.now_millis;
+            let now = inner.now_nanos;
             let next = inner
                 .timers
                 .iter()
                 .map(|(deadline, _)| *deadline)
                 .filter(|deadline| *deadline > now)
                 .min()?;
-            inner.now_millis = next;
+            inner.now_nanos = next;
             Some(take_due_(&mut inner.timers, next))
         });
         let Some(due) = due else {
@@ -266,11 +267,11 @@ impl<I: MockInstant, A: AllocatorClone> ManualClock<I, A> {
         true
     }
 
-    /// 推进 `by` 毫秒并**在锁外**唤醒到期任务。
-    fn jump_by_(&self, by_millis: u64) {
+    /// 推进 `by` 纳秒并**在锁外**唤醒到期任务。
+    fn jump_by_(&self, by_nanos: u128) {
         let due = self.with_(|inner| {
-            inner.now_millis = inner.now_millis.saturating_add(by_millis);
-            let now = inner.now_millis;
+            inner.now_nanos = inner.now_nanos.saturating_add(by_nanos);
+            let now = inner.now_nanos;
             take_due_(&mut inner.timers, now)
         });
         for waker in due {
@@ -281,14 +282,14 @@ impl<I: MockInstant, A: AllocatorClone> ManualClock<I, A> {
 
 /// 从唤醒表里摘掉所有 `deadline <= now` 的条目并返回它们的 waker。
 fn take_due_<A: AllocatorClone>(
-    timers: &mut Vec<(u64, Waker), A>,
-    now_millis: u64,
+    timers: &mut Vec<(u128, Waker), A>,
+    now_nanos: u128,
 ) -> Vec<Waker, A> {
     let alloc = timers.allocator().clone();
     let mut due = Vec::new_in(alloc);
     let mut index = 0;
     while index < timers.len() {
-        if timers[index].0 <= now_millis {
+        if timers[index].0 <= now_nanos {
             let (_, waker) = timers.swap_remove(index);
             due.push(waker);
         } else {
@@ -302,7 +303,7 @@ impl<I: MockInstant, A: AllocatorClone> TrClock for ManualClock<I, A> {
     type Instant = I;
 
     fn now(&self) -> Self::Instant {
-        I::from_millis(self.now_millis_())
+        I::from_nanos(self.now_nanos_())
     }
 }
 
@@ -347,7 +348,7 @@ impl<I: MockInstant, A: AllocatorClone> ManualClockApi for ManualClock<I, A> {
     }
 
     fn next_deadline(&self) -> Option<Self::Instant> {
-        let now = self.now_millis_();
+        let now = self.now_nanos_();
         let deadline = self.with_(|inner| {
             inner
                 .timers
@@ -356,7 +357,7 @@ impl<I: MockInstant, A: AllocatorClone> ManualClockApi for ManualClock<I, A> {
                 .filter(|deadline| *deadline > now)
                 .min()
         })?;
-        Some(I::from_millis(deadline))
+        Some(I::from_nanos(deadline))
     }
 
     fn try_advance_to_next(&self) -> bool {
@@ -364,12 +365,12 @@ impl<I: MockInstant, A: AllocatorClone> ManualClockApi for ManualClock<I, A> {
     }
 
     fn advance_by(&self, by: Duration) {
-        self.jump_by_(by.as_millis() as u64);
+        self.jump_by_(by.as_nanos());
     }
 
     fn advance_to(&self, at: Self::Instant) {
-        let target = at.as_millis();
-        let now = self.now_millis_();
+        let target = at.as_nanos();
+        let now = self.now_nanos_();
         self.jump_by_(target.saturating_sub(now));
     }
 
@@ -382,15 +383,13 @@ impl<I: MockInstant, A: AllocatorClone> ManualClockApi for ManualClock<I, A> {
     }
 
     fn sleep(&self, duration: Duration) -> Self::Delay {
-        let deadline = self
-            .now_millis_()
-            .saturating_add(duration.as_millis() as u64);
+        let deadline = self.now_nanos_().saturating_add(duration.as_nanos());
         MockDelay::new_(self.clone(), deadline)
     }
 
     fn interval(&self, period: Duration) -> Self::Interval {
         assert!(period > Duration::ZERO, "`period` must be non-zero.");
-        MockInterval::new_(self.clone(), period.as_millis() as u64)
+        MockInterval::new_(self.clone(), period.as_nanos())
     }
 }
 
@@ -409,7 +408,7 @@ mod tests {
 
     use super::{ManualClock, ManualClockApi};
     use crate::{
-        instant::{MillisInstant, MockInstant},
+        instant::{MockInstant, NanosInstant},
         support_::CountingAlloc_,
     };
 
@@ -432,8 +431,8 @@ mod tests {
         let clock = ManualClock::new();
         let low = Arc::new(AtomicUsize::new(0));
         let high = Arc::new(AtomicUsize::new(0));
-        clock.register_(100, Arc::new(Counter_(Arc::clone(&low))).into());
-        clock.register_(200, Arc::new(Counter_(Arc::clone(&high))).into());
+        clock.register_(100_000_000, Arc::new(Counter_(Arc::clone(&low))).into());
+        clock.register_(200_000_000, Arc::new(Counter_(Arc::clone(&high))).into());
 
         assert!(clock.try_advance_to_next());
         assert_eq!(clock.now().as_millis(), 100);
@@ -469,7 +468,7 @@ mod tests {
     fn advance_by_duration_wakes_overdue() {
         let clock = ManualClock::new();
         let counter = Arc::new(AtomicUsize::new(0));
-        clock.register_(100, Arc::new(Counter_(Arc::clone(&counter))).into());
+        clock.register_(100_000_000, Arc::new(Counter_(Arc::clone(&counter))).into());
 
         clock.advance_by(Duration::from_millis(250));
 
@@ -535,13 +534,13 @@ mod tests {
         let waker = Waker::noop();
 
         {
-            let mut back = pin!(clock.advance_until(crate::instant::MillisInstant::new(4_000)));
+            let mut back = pin!(clock.advance_until(NanosInstant::from_millis(4_000)));
             let mut cx = Context::from_waker(waker);
             assert!(matches!(back.as_mut().poll(&mut cx), Poll::Ready(())));
         }
         assert_eq!(clock.now().as_millis(), 10_000);
 
-        let mut forward = pin!(clock.advance_until(crate::instant::MillisInstant::new(30_000)));
+        let mut forward = pin!(clock.advance_until(NanosInstant::from_millis(30_000)));
         let mut cx = Context::from_waker(waker);
         assert!(matches!(forward.as_mut().poll(&mut cx), Poll::Ready(())));
         assert_eq!(clock.now().as_millis(), 30_000);
@@ -587,11 +586,11 @@ mod tests {
         assert!(clock.next_deadline().is_none());
 
         clock.register_(
-            300,
+            300_000_000,
             Arc::new(Counter_(Arc::new(AtomicUsize::new(0)))).into(),
         );
         clock.register_(
-            100,
+            100_000_000,
             Arc::new(Counter_(Arc::new(AtomicUsize::new(0)))).into(),
         );
 
@@ -607,15 +606,15 @@ mod tests {
     #[test]
     fn allocations_go_through_the_provided_allocator_() {
         let alloc = CountingAlloc_::new_();
-        let clock = ManualClock::<MillisInstant, _>::new_in(alloc.clone());
+        let clock = ManualClock::new_in(alloc.clone());
         let after_construct = alloc.count_();
         assert!(
             after_construct >= 1,
             "构造 ManualClock 应当通过 A 分配共享状态外壳"
         );
 
-        for index in 0..64u64 {
-            clock.register_(1_000 + index, core::task::Waker::noop().clone());
+        for index in 0..64u128 {
+            clock.register_(1_000_000_000 + index, core::task::Waker::noop().clone());
         }
 
         assert!(
@@ -634,7 +633,7 @@ mod tests {
     #[test]
     fn manual_clock_accepts_borrowed_allocator_() {
         let alloc = CountingAlloc_::new_();
-        let clock = ManualClock::<MillisInstant, _>::with_instant_in(&alloc);
+        let clock = ManualClock::new_in(&alloc);
         clock.advance_by(Duration::from_millis(1));
         assert_eq!(clock.now().as_millis(), 1);
         assert!(alloc.count_() >= 1, "共享外壳分配应当经过借用的分配器");
@@ -649,9 +648,9 @@ mod tests {
     #[test]
     fn advance_until_box_uses_the_provided_allocator_() {
         let alloc = CountingAlloc_::new_();
-        let clock = ManualClock::<MillisInstant, _>::new_in(alloc.clone());
+        let clock = ManualClock::new_in(alloc.clone());
         let before = alloc.count_();
-        let advance = clock.advance_until(MillisInstant::new(10));
+        let advance = clock.advance_until(NanosInstant::new(10));
         assert!(
             alloc.count_() > before,
             "MockAdvance 的 Box 应当使用传入的 A 分配"

@@ -2,15 +2,12 @@
 
 use core::{fmt, future::Future, time::Duration};
 
-use abs_art::{
-    TrBlockOn, TrClock, TrDelay, TrMockClock, TrSpawnBlocking,
-    TrSpawnSend, TrTime,
-};
+use abs_art::{TrBlockOn, TrClock, TrDelay, TrMockClock, TrSpawnBlocking, TrSpawnSend, TrTime};
 
 use crate::{
     advance::MockAdvance,
     clock::{ManualClock, ManualClockApi},
-    instant::MillisInstant,
+    instant::NanosInstant,
 };
 
 /// 把 `inner` 的时间换成 `clock` 的装饰器。
@@ -38,7 +35,7 @@ use crate::{
 /// assert_eq!(value.now().as_millis(), 5_000);
 /// assert_eq!(value.clock().now().as_millis(), 5_000);
 /// ```
-pub struct ManualTime<R, C: ManualClockApi = ManualClock<MillisInstant>> {
+pub struct ManualTime<R, C: ManualClockApi = ManualClock<NanosInstant>> {
     /// 被装饰的运行时值。
     inner_: R,
     /// 手动时钟（时间能力的唯一来源）。

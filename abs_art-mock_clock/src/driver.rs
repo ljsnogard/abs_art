@@ -152,7 +152,7 @@ mod tests {
     use crate::{
         clock::{ManualClock, ManualClockApi},
         decorator::ManualTime,
-        instant::{MillisInstant, MockInstant},
+        instant::MockInstant,
         support_::{CountingAlloc_, FakeRt_},
     };
 
@@ -300,7 +300,7 @@ mod tests {
     #[test]
     fn supervisor_boxes_use_the_provided_allocator_() {
         let alloc = CountingAlloc_::new_();
-        let clock = ManualClock::<MillisInstant, _>::new_in(alloc.clone());
+        let clock = ManualClock::new_in(alloc.clone());
         let before = alloc.count_();
         let tick_capture = 0u64;
         let supervisor = Supervisor::new(NonZeroFuture_ { value_: 1 }, clock, move || {

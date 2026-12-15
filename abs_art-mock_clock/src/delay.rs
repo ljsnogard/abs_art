@@ -19,26 +19,34 @@ use crate::{clock::ManualClock, instant::MockInstant};
 pub struct MockDelay<I: MockInstant, A: AllocatorClone = Global> {
     /// 时钟句柄。
     clock_: ManualClock<I, A>,
-    /// 截止时刻（毫秒刻度）。
-    deadline_millis_: u64,
+    /// 截止时刻（纳秒刻度）。
+    deadline_nanos_: u128,
     /// 上次登记的 waker。
     registered_: Option<Waker>,
 }
 
 impl<I: MockInstant, A: AllocatorClone> MockDelay<I, A> {
     /// 后端起构造：由 [`crate::ManualClockApi::sleep`] 调用。
-    pub(crate) fn new_(clock: ManualClock<I, A>, deadline_millis: u64) -> Self {
+    pub(crate) fn new_(clock: ManualClock<I, A>, deadline_nanos: u128) -> Self {
         Self {
             clock_: clock,
-            deadline_millis_: deadline_millis,
+            deadline_nanos_: deadline_nanos,
             registered_: None,
         }
     }
 
-    /// 本 delay 的截止时刻（毫秒刻度）。
+    /// 本 delay 的截止时刻（兼容接口：向下取整到毫秒）。
+    ///
+    /// 需要精确的亚毫秒截止时刻时用 [`deadline_nanos`](Self::deadline_nanos)。
     #[must_use]
     pub fn deadline_millis(&self) -> u64 {
-        self.deadline_millis_
+        (self.deadline_nanos_ / 1_000_000).min(u128::from(u64::MAX)) as u64
+    }
+
+    /// 本 delay 的精确截止时刻（纳秒刻度）。
+    #[must_use]
+    pub fn deadline_nanos(&self) -> u128 {
+        self.deadline_nanos_
     }
 }
 
@@ -57,7 +65,7 @@ impl<I: MockInstant, A: AllocatorClone> Future for MockDelay<I, A> {
         let candidate = stale.then(|| cx.waker().clone());
         if this
             .clock_
-            .is_elapsed_or_register_(this.deadline_millis_, candidate)
+            .is_elapsed_or_register_(this.deadline_nanos_, candidate)
         {
             return Poll::Ready(());
         }
@@ -75,30 +83,39 @@ impl<I: MockInstant, A: AllocatorClone> Future for MockDelay<I, A> {
 pub struct MockInterval<I: MockInstant, A: AllocatorClone = Global> {
     /// 时钟句柄。
     clock_: ManualClock<I, A>,
-    /// 周期起点（构造时刻，毫秒刻度）。
-    start_millis_: u64,
-    /// 周期（毫秒）。
-    period_millis_: u64,
+    /// 周期起点（构造时刻，纳秒刻度）。
+    start_nanos_: u128,
+    /// 周期（纳秒）。
+    period_nanos_: u128,
     /// 是否还没交付首次 tick。
     first_: bool,
 }
 
 impl<I: MockInstant, A: AllocatorClone> MockInterval<I, A> {
     /// 后端起构造：由 [`crate::ManualClockApi::interval`] 调用。
-    pub(crate) fn new_(clock: ManualClock<I, A>, period_millis: u64) -> Self {
-        let start = clock.now_millis_();
+    pub(crate) fn new_(clock: ManualClock<I, A>, period_nanos: u128) -> Self {
+        debug_assert!(period_nanos > 0, "`period` must be non-zero.");
+        let start = clock.now_nanos_();
         Self {
             clock_: clock,
-            start_millis_: start,
-            period_millis_: period_millis,
+            start_nanos_: start,
+            period_nanos_: period_nanos,
             first_: true,
         }
     }
 
-    /// 周期（毫秒）。
+    /// 周期（兼容接口：向下取整到毫秒）。
+    ///
+    /// 需要精确的亚毫秒周期时用 [`period_nanos`](Self::period_nanos)。
     #[must_use]
     pub fn period_millis(&self) -> u64 {
-        self.period_millis_
+        (self.period_nanos_ / 1_000_000).min(u128::from(u64::MAX)) as u64
+    }
+
+    /// 周期（精确纳秒刻度）。
+    #[must_use]
+    pub fn period_nanos(&self) -> u128 {
+        self.period_nanos_
     }
 }
 
@@ -111,18 +128,14 @@ impl<I: MockInstant, A: AllocatorClone> TrInterval for MockInterval<I, A> {
     fn tick(&mut self) -> Self::Tick<'_> {
         if self.first_ {
             self.first_ = false;
-            return MockDelay::new_(self.clock_.clone(), self.start_millis_);
+            return MockDelay::new_(self.clock_.clone(), self.start_nanos_);
         }
-        // 亚毫秒周期在毫秒刻度下被截断为 0：保留既有的立即 tick 行为，避免除零。
-        if self.period_millis_ == 0 {
-            return MockDelay::new_(self.clock_.clone(), self.start_millis_);
-        }
-        let now = self.clock_.now_millis_();
-        let elapsed = now.saturating_sub(self.start_millis_);
-        let periods = (elapsed / self.period_millis_).saturating_add(1);
+        let now = self.clock_.now_nanos_();
+        let elapsed = now.saturating_sub(self.start_nanos_);
+        let periods = (elapsed / self.period_nanos_).saturating_add(1);
         let deadline = self
-            .start_millis_
-            .saturating_add(periods.saturating_mul(self.period_millis_));
+            .start_nanos_
+            .saturating_add(periods.saturating_mul(self.period_nanos_));
         MockDelay::new_(self.clock_.clone(), deadline)
     }
 }
@@ -148,9 +161,12 @@ mod tests {
         time::Instant,
     };
 
-    use abs_art::TrInterval;
+    use abs_art::{TrClock, TrInterval};
 
-    use crate::clock::{ManualClock, ManualClockApi};
+    use crate::{
+        clock::{ManualClock, ManualClockApi},
+        instant::MockInstant,
+    };
 
     /// 目的：验证 delay 在时钟未推进时是 `Pending`、推进到点后变 `Ready`。
     ///
@@ -185,6 +201,75 @@ mod tests {
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
         assert!(matches!(delay.as_mut().poll(&mut cx), Poll::Ready(())));
+    }
+
+    /// 目的：验证亚毫秒 `sleep` 能精确等待，不再被截断为 0ms。
+    ///
+    /// 手段：构造 500µs 的 delay，手工 poll；先推进 499µs，再推进 1µs。
+    ///
+    /// 判断：499µs 时仍 `Pending`，累计 500µs 时 `Ready`，且 `now()` 精确为
+    /// 500_000ns。
+    ///
+    /// Purpose: verify sub-millisecond `sleep` waits precisely without being
+    /// truncated to 0ms.
+    ///
+    /// Method: poll a 500µs delay, advance 499µs, then advance 1µs.
+    ///
+    /// Criteria: still `Pending` at 499µs, `Ready` at 500µs, and `now()` is
+    /// exactly 500_000ns.
+    #[test]
+    fn sub_millisecond_delay_waits_exactly_() {
+        let clock = ManualClock::new();
+        let mut delay = pin!(clock.sleep(Duration::from_micros(500)));
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        assert!(matches!(delay.as_mut().poll(&mut cx), Poll::Pending));
+        clock.advance_by(Duration::from_micros(499));
+        assert!(matches!(delay.as_mut().poll(&mut cx), Poll::Pending));
+        clock.advance_by(Duration::from_micros(1));
+        assert!(matches!(delay.as_mut().poll(&mut cx), Poll::Ready(())));
+        assert_eq!(clock.now().as_nanos(), 500_000);
+    }
+
+    /// 目的：验证亚毫秒 `interval` 保留周期与相位的精确纳秒计算。
+    ///
+    /// 手段：构造 500µs 周期并消费首次 tick；一次推进 1_200µs 后请求下一次 tick，
+    /// 再推进 299µs 与 1µs。
+    ///
+    /// 判断：下一次 tick 对齐到 1_500µs（1_200µs 时仍 `Pending`，1_499µs 仍
+    /// `Pending`，1_500µs 才 `Ready`），不补齐 500µs/1_000µs 两个错过的格子。
+    ///
+    /// Purpose: verify sub-millisecond `interval` preserves exact nanosecond
+    /// period and phase.
+    ///
+    /// Method: create a 500µs interval and consume the first tick; advance
+    /// 1_200µs, request the next tick, then advance 299µs and 1µs.
+    ///
+    /// Criteria: the next tick aligns to 1_500µs (`Pending` at 1_200µs and
+    /// 1_499µs, `Ready` only at 1_500µs) and skips the missed 500/1_000µs ticks.
+    #[test]
+    fn sub_millisecond_interval_preserves_phase_and_skips_missed_() {
+        let clock = ManualClock::new();
+        let mut interval = clock.interval(Duration::from_micros(500));
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        {
+            let mut first = pin!(interval.tick());
+            assert!(matches!(first.as_mut().poll(&mut cx), Poll::Ready(())));
+        }
+
+        clock.advance_by(Duration::from_micros(1_200));
+        {
+            let mut second = pin!(interval.tick());
+            assert!(matches!(second.as_mut().poll(&mut cx), Poll::Pending));
+            clock.advance_by(Duration::from_micros(299));
+            assert!(matches!(second.as_mut().poll(&mut cx), Poll::Pending));
+            clock.advance_by(Duration::from_micros(1));
+            assert!(matches!(second.as_mut().poll(&mut cx), Poll::Ready(())));
+        }
+        assert_eq!(clock.now().as_nanos(), 1_500_000);
     }
 
     /// 目的：验证周期源首次 tick 立即完成、之后每周期一次。
