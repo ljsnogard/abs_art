@@ -31,8 +31,9 @@ pub struct MockAdvance<C: ManualClockApi> {
     ///
     /// 装在 `Box` 里是为了让本类型**无条件 `Unpin`**：`TrClock::Instant` 只保证
     /// `Copy + Ord + Add + Sub + 'static`，并不保证 `Unpin`，而 `Pin::get_mut`
-    /// 需要 `Self: Unpin`。`Box<T>: Unpin` 无条件成立（一次分配换掉一层约束）。
-    until_: Option<Box<C::Instant>>,
+    /// 需要 `Self: Unpin`。`Box<T, A>: Unpin` 无条件成立（一次分配换掉一层约束），
+    /// 分配器与时钟的 `C::Alloc` 一致。
+    until_: Option<Box<C::Instant, C::Alloc>>,
     /// 是否已经推进过（再次 poll 直接完成）。
     done_: bool,
 }
@@ -50,10 +51,11 @@ impl<C: ManualClockApi> MockAdvance<C> {
 
     /// 「推进到 `at`」的 future（由 [`abs_art::TrMockClock::advance_until`] 调用）。
     pub(crate) fn until_(clock: C, at: C::Instant) -> Self {
+        let alloc = clock.allocator().clone();
         Self {
             clock_: clock,
             by_: None,
-            until_: Some(Box::new(at)),
+            until_: Some(Box::new_in(at, alloc)),
             done_: false,
         }
     }
@@ -90,7 +92,10 @@ mod tests {
 
     use abs_art::{TrClock, TrMockClock};
 
-    use crate::{clock::ManualClock, instant::MockInstant};
+    use crate::{
+        clock::ManualClock,
+        instant::{MockInstant, NanosInstant},
+    };
 
     /// 目的：验证推进发生在**被 poll** 时，而不是构造 future 时。
     ///
@@ -123,13 +128,13 @@ mod tests {
         let waker = Waker::noop();
 
         {
-            let mut back = pin!(clock.advance_until(crate::instant::MillisInstant::new(4_000)));
+            let mut back = pin!(clock.advance_until(NanosInstant::from_millis(4_000)));
             let mut cx = Context::from_waker(waker);
             assert!(matches!(back.as_mut().poll(&mut cx), Poll::Ready(())));
         }
         assert_eq!(clock.now().as_millis(), 10_000);
 
-        let mut forward = pin!(clock.advance_until(crate::instant::MillisInstant::new(30_000)));
+        let mut forward = pin!(clock.advance_until(NanosInstant::from_millis(30_000)));
         let mut cx = Context::from_waker(waker);
         assert!(matches!(forward.as_mut().poll(&mut cx), Poll::Ready(())));
         assert_eq!(clock.now().as_millis(), 30_000);

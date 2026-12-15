@@ -15,7 +15,19 @@
 
 （新增 issue 时在此登记；关闭的保留编号并标注状态）
 
-- 暂无。
+- [#1](https://github.com/ljsnogard/abs_art/issues/1) MockDelay 的 check-then-register
+  竞态会让已到期任务永久挂起 —— **已修复**（PR #5，
+  `bugfix/mock-clock-race-and-missed-tick`，回归测试
+  `delay_is_ready_when_clock_advances_before_registration_`）。
+- [#2](https://github.com/ljsnogard/abs_art/issues/2) MockInterval 落后时连续补齐错过的
+  周期，与 TrTime 契约不一致 —— **已修复**（PR #5，回归测试
+  `interval_skips_missed_ticks_after_overshoot_`；同时对齐 smoke / tokio 文档）。
+- [#3](https://github.com/ljsnogard/abs_art/issues/3) ManualClock 毫秒精度限制与
+  MockInstant 扩展点文档不一致 —— **已实现**（PR #8：内部纳秒刻度、
+  默认 `NanosInstant`、`MockInstant` 增加默认 `from_nanos` / `as_nanos`）。
+- [#6](https://github.com/ljsnogard/abs_art/issues/6) mock_clock 的 Arc/Vec 支持传入
+  `A: AllocatorClone` —— **已实现**（PR #7，同时覆盖 `MockAdvance` 与
+  `Supervisor` 的 `Box`，并支持借用型分配器）。
 
 ---
 
