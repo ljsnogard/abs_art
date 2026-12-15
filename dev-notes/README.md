@@ -23,9 +23,7 @@
   周期，与 TrTime 契约不一致 —— **已修复，待合并**（PR #5，回归测试
   `interval_skips_missed_ticks_after_overshoot_`；同时对齐 smoke / tokio 文档）。
 - [#3](https://github.com/ljsnogard/abs_art/issues/3) ManualClock 毫秒精度限制与
-  MockInstant 扩展点文档不一致 —— **待定**（精度设计边界，可能涉及公开 API）。
-- [#4](https://github.com/ljsnogard/abs_art/issues/4) Supervisor 空闲判据是启发式：
-  补齐 Tokio 唤醒登记说明与保证边界 —— **待定**（文档/保证边界）。
+  MockInstant 扩展点文档不一致 —— **按提升精度的方向改进设计中**（可能涉及公开 API）。
 
 ---
 
