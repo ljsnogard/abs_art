@@ -181,7 +181,30 @@ impl<I: MockInstant> ManualClock<I> {
         self.with_(|inner| inner.now_millis)
     }
 
-    /// 登记一个到期 waker（内部用）。
+    /// 若 `now >= deadline` 返回 `true`（不登记）；否则在提供 waker 时登记并返回 `false`。
+    ///
+    /// **到期检查与 waker 登记在同一个临界区内完成**，因此不会出现「检查时未到期、
+    /// 登记前时钟被推进到 deadline」而漏掉唤醒的竞态。waker 的 `clone` 由调用方在
+    /// 锁外完成，锁内只做内存操作。
+    pub(crate) fn is_elapsed_or_register_(
+        &self,
+        deadline_millis: u64,
+        waker: Option<Waker>,
+    ) -> bool {
+        self.with_(|inner| {
+            if inner.now_millis >= deadline_millis {
+                true
+            } else {
+                if let Some(waker) = waker {
+                    inner.timers.push((deadline_millis, waker));
+                }
+                false
+            }
+        })
+    }
+
+    /// 无条件登记一个到期 waker（仅测试里构造「已到期表项」时使用）。
+    #[cfg(test)]
     pub(crate) fn register_(&self, deadline_millis: u64, waker: Waker) {
         self.with_(|inner| inner.timers.push((deadline_millis, waker)));
     }
