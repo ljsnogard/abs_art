@@ -24,6 +24,8 @@
   `interval_skips_missed_ticks_after_overshoot_`；同时对齐 smoke / tokio 文档）。
 - [#3](https://github.com/ljsnogard/abs_art/issues/3) ManualClock 毫秒精度限制与
   MockInstant 扩展点文档不一致 —— **按提升精度的方向改进设计中**（可能涉及公开 API）。
+- [#6](https://github.com/ljsnogard/abs_art/issues/6) mock_clock 的 Arc/Vec 支持传入
+  `A: AllocatorClone` —— **实现中**（`feat/mock-clock-allocator`）。
 
 ---
 
