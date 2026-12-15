@@ -47,26 +47,27 @@ const STALL_LIMIT_: u32 = 64;
 ///
 /// 连续停滞达到内部上限（64 轮）「没跑到任务、也没有可推进的定时器」时 panic——
 /// 把「忘了推进时钟 / 真的死锁 / 时钟被冻结却没人推」这类静默挂起变成响亮失败。
-pub struct Supervisor<F, C: ManualClockApi, T: Fn() -> bool> {
+pub struct Supervisor<F, C: ManualClockApi, T: FnMut() -> bool> {
     /// 测试主体。
-    body_: Pin<Box<F>>,
+    body_: Box<F, C::Alloc>,
     /// 手动时钟。
     clock_: C,
     /// 后端的执行器 tick 钩子（返回「本轮有没有跑到任务」）。
-    tick_: Box<T>,
+    tick_: Box<T, C::Alloc>,
     /// 连续停滞轮数。
     stalled_: u32,
     /// 连续「执行器没活」的轮数。
     idle_streak_: u32,
 }
 
-impl<F, C: ManualClockApi, T: Fn() -> bool> Supervisor<F, C, T> {
+impl<F, C: ManualClockApi, T: FnMut() -> bool> Supervisor<F, C, T> {
     /// 用主体、时钟与 tick 钩子构造驱动适配器。
     pub fn new(body: F, clock: C, tick: T) -> Self {
+        let alloc = clock.allocator().clone();
         Self {
-            body_: Box::pin(body),
+            body_: Box::new_in(body, alloc.clone()),
             clock_: clock,
-            tick_: Box::new(tick),
+            tick_: Box::new_in(tick, alloc),
             stalled_: 0,
             idle_streak_: 0,
         }
@@ -78,15 +79,19 @@ impl<F, C: ManualClockApi, T: Fn() -> bool> Supervisor<F, C, T> {
     }
 }
 
-impl<F: Future, C: ManualClockApi, T: Fn() -> bool> Future for Supervisor<F, C, T> {
+impl<F: Future, C: ManualClockApi, T: FnMut() -> bool> Future for Supervisor<F, C, T> {
     type Output = F::Output;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // 所有字段都是 `Unpin`（`Pin<Box<_>>` 与 `Box<_>` 恒为 `Unpin`，时钟 trait 要求
-        // `Unpin`），因此 `Supervisor` 自动 `Unpin`，这里无需 unsafe 投影。
+        // 所有字段都是 `Unpin`（`Box<_, _>` 恒为 `Unpin`，时钟 trait 要求 `Unpin`），
+        // 因此 `Supervisor` 自动 `Unpin`。
         let this = self.get_mut();
 
-        if let Poll::Ready(value) = this.body_.as_mut().poll(cx) {
+        // SAFETY：`body_` 是 `Box` 的堆分配，移动 `Supervisor` 不会移动堆上的 future；
+        // 本类型没有暴露把 future 移出盒子的接口，也没有在 poll 间替换该盒子，因此堆上
+        // 地址在 pin 期间保持稳定。这里只交出按 `&mut` 借用的 pinned 视图，不移动它。
+        let body = unsafe { Pin::new_unchecked(&mut *this.body_) };
+        if let Poll::Ready(value) = body.poll(cx) {
             return Poll::Ready(value);
         }
 
@@ -134,8 +139,8 @@ mod tests {
 
     use alloc::string::{String, ToString};
     use core::{
-        future::pending,
-        pin::pin,
+        future::{Future, pending},
+        pin::{Pin, pin},
         task::{Context, Poll, Waker},
         time::Duration,
     };
@@ -147,9 +152,23 @@ mod tests {
     use crate::{
         clock::{ManualClock, ManualClockApi},
         decorator::ManualTime,
-        instant::MockInstant,
-        support_::FakeRt_,
+        instant::{MillisInstant, MockInstant},
+        support_::{CountingAlloc_, FakeRt_},
     };
+
+    /// 非零大小、永不就绪的测试主体，用来确认 `Supervisor` 的 `Box` 真的发生分配。
+    struct NonZeroFuture_ {
+        value_: u64,
+    }
+
+    impl Future for NonZeroFuture_ {
+        type Output = ();
+
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+            let _ = self.value_;
+            Poll::Pending
+        }
+    }
 
     /// 目的：验证驱动会把主体推进到 delay 到期（无需任何真实运行时）。
     ///
@@ -270,5 +289,27 @@ mod tests {
             }
         }));
         assert!(outcome.is_err(), "冻结的时钟不该被驱动推进");
+    }
+
+    /// 目的：验证 `Supervisor` 持有的主体与 tick 钩子 `Box` 都走时钟的 `A` 分配器。
+    ///
+    /// 手段：用计数分配器构造时钟，创建 `Supervisor` 时分别把非零大小的 future 与
+    /// 捕获了状态的闭包装进 `Box`；记录并比较构造前后的分配次数。
+    ///
+    /// 判断：构造后分配计数至少增加 2（body 与 tick 各一次），且不经过 `Global`。
+    #[test]
+    fn supervisor_boxes_use_the_provided_allocator_() {
+        let alloc = CountingAlloc_::new_();
+        let clock = ManualClock::<MillisInstant, _>::new_in(alloc.clone());
+        let before = alloc.count_();
+        let tick_capture = 0u64;
+        let supervisor = Supervisor::new(NonZeroFuture_ { value_: 1 }, clock, move || {
+            tick_capture == 1
+        });
+        assert!(
+            alloc.count_() >= before + 2,
+            "Supervisor 的 body 与 tick Box 应当使用传入的 A 分配"
+        );
+        drop(supervisor);
     }
 }

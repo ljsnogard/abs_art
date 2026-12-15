@@ -39,11 +39,17 @@ use crate::{
 ///    返回 `false`——[`crate::Supervisor`] 依赖这个信号判定真死锁；
 /// 3. [`is_frozen`](Self::is_frozen) 为 `true` 时，[`crate::Supervisor`] 不自动推进。
 pub trait ManualClockApi: abs_art::TrMockClock + Clone + Unpin {
+    /// 本时钟使用的分配器类型。
+    type Alloc: AllocatorClone;
+
     /// 本时钟产出的 delay future（即 `TrDelay::Delay`）。
     type Delay: Future<Output = ()>;
 
     /// 本时钟产出的周期源（即 `TrTime::Interval`）。
     type Interval: TrInterval;
+
+    /// 取本时钟的分配器句柄（供派生对象分配，例如 `MockAdvance` 的内部盒子）。
+    fn allocator(&self) -> &Self::Alloc;
 
     /// 下一个「尚未到期」的截止时刻。
     fn next_deadline(&self) -> Option<Self::Instant>;
@@ -332,8 +338,13 @@ impl<I: MockInstant, A: AllocatorClone> TrMockClock for ManualClock<I, A> {
 }
 
 impl<I: MockInstant, A: AllocatorClone> ManualClockApi for ManualClock<I, A> {
+    type Alloc = A;
     type Delay = MockDelay<I, A>;
     type Interval = MockInterval<I, A>;
+
+    fn allocator(&self) -> &Self::Alloc {
+        Arc::allocator(&self.inner_)
+    }
 
     fn next_deadline(&self) -> Option<Self::Instant> {
         let now = self.now_millis_();
@@ -387,21 +398,20 @@ impl<I: MockInstant, A: AllocatorClone> ManualClockApi for ManualClock<I, A> {
 mod tests {
     //! [`ManualClock`] 的推进与唤醒语义。
 
-    use alloc::{alloc::Global, task::Wake};
-    use core::{
-        alloc::{AllocError, Allocator, AllocatorClone, Layout},
-        ptr::NonNull,
-        time::Duration,
-    };
+    use alloc::task::Wake;
+    use core::time::Duration;
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
 
-    use abs_art::TrClock;
+    use abs_art::{TrClock, TrMockClock};
 
     use super::{ManualClock, ManualClockApi};
-    use crate::instant::{MillisInstant, MockInstant};
+    use crate::{
+        instant::{MillisInstant, MockInstant},
+        support_::CountingAlloc_,
+    };
 
     /// 只数唤醒次数的 waker。
     struct Counter_(Arc<AtomicUsize>);
@@ -411,40 +421,6 @@ mod tests {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
     }
-
-    /// 转发给 `Global` 并统计 `allocate` 次数的测试分配器；克隆共享同一计数。
-    #[derive(Clone)]
-    struct CountingAlloc_(Arc<AtomicUsize>);
-
-    impl CountingAlloc_ {
-        /// 造一个计数为 0 的分配器。
-        fn new_() -> Self {
-            Self(Arc::new(AtomicUsize::new(0)))
-        }
-
-        /// 读取累计分配次数。
-        fn count_(&self) -> usize {
-            self.0.load(Ordering::SeqCst)
-        }
-    }
-
-    // SAFETY：所有分配都转发给 `Global`，只额外记录计数；`CountingAlloc_` 不保存
-    // 任何需要维持生命周期的状态，分配块可由任意克隆（同样转发到 `Global`）释放。
-    unsafe impl Allocator for CountingAlloc_ {
-        fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Global.allocate(layout)
-        }
-
-        unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
-            // SAFETY：调用方保证 `ptr`/`layout` 来自本分配器（实际是 `Global`）的分配。
-            unsafe { Global.deallocate(ptr, layout) }
-        }
-    }
-
-    // SAFETY：克隆共享同一份计数器并同样把所有操作转发给 `Global`，克隆与原件的
-    // 分配器等价：任一克隆分配的块可由任一克隆释放，计数器的共享不会失效分配块。
-    unsafe impl AllocatorClone for CountingAlloc_ {}
 
     /// 目的：验证 `advance_to_next` 推进到下一个到期时刻，并且**只在**到期后唤醒。
     ///
@@ -662,5 +638,24 @@ mod tests {
         clock.advance_by(Duration::from_millis(1));
         assert_eq!(clock.now().as_millis(), 1);
         assert!(alloc.count_() >= 1, "共享外壳分配应当经过借用的分配器");
+    }
+
+    /// 目的：验证 `MockAdvance` 内部的 `Box` 也使用时钟的 `A` 分配器。
+    ///
+    /// 手段：用计数分配器构造时钟，记录计数后调用 `advance_until` 创建推进 future。
+    ///
+    /// 判断：创建 future 时分配计数增长，说明 `Box<C::Instant, C::Alloc>` 经过 `A`，
+    /// 而不是绕过到 `Global`。
+    #[test]
+    fn advance_until_box_uses_the_provided_allocator_() {
+        let alloc = CountingAlloc_::new_();
+        let clock = ManualClock::<MillisInstant, _>::new_in(alloc.clone());
+        let before = alloc.count_();
+        let advance = clock.advance_until(MillisInstant::new(10));
+        assert!(
+            alloc.count_() > before,
+            "MockAdvance 的 Box 应当使用传入的 A 分配"
+        );
+        drop(advance);
     }
 }
