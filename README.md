@@ -269,7 +269,7 @@ assert!(started.elapsed() < core::time::Duration::from_secs(1)); // 真实时间
 | --- | --- | --- |
 | smol | `smol::block_on(Supervisor)` | `LocalExecutor::try_tick()` |
 | compio | `Runtime::block_on(Supervisor)` | `Runtime::run()` |
-| tokio | `Handle::block_on(LocalSet::run_until(Supervisor))` | 不需要（`block_on` 自己驱动任务） |
+| tokio | `Handle::block_on(LocalSet::run_until(Supervisor))` | 唤醒登记折算（`block_on_advancing` 内的 `WOKE_`） |
 
 三点设计要点：
 
@@ -281,8 +281,9 @@ assert!(started.elapsed() < core::time::Duration::from_secs(1)); // 真实时间
 2. **装饰器而非改造后端**：`ManualTime<R>` 只把 `TrDelay` / `TrClock` / `TrTime` 换成手动
    时钟，其余能力（`spawn` / `spawn_blocking` / `block_on` / 身份）原样委托给 `R`——
    因此「时刻与计时器同源」天然成立，而本地队列仍从 `inner()` 上取。
-3. **静默挂起变响亮失败**：驱动在「既没有就绪任务、也没有可推进的定时器」时 panic，
-   而不是让测试永远挂着。
+3. **静默挂起变响亮失败**：默认策略在「既没有就绪任务、也没有可推进的定时器」连续停滞
+   64 轮时 panic，而不是让测试永远挂着；需要等外部事件时可改用 `SupervisorPolicy`
+   的 `StallAction::Park`。
 
 **注意**：`mock-clock` 不在任何后端的默认 features 里；`just test-mock-clock` 会把它在
 四个 crate 上跑一遍。
