@@ -56,11 +56,14 @@
 //! # 平台
 //!
 //! 本 crate 是 **`no_std`** 的：只用 `core` + `alloc`（`alloc::sync::Arc` 共享时钟、
-//! `alloc::vec::Vec` 存到期表），互斥用同仓库的 [`atomic_sync`]（`no_std` 的
-//! `SpinningMutexOwned`）而不是自己造锁。模拟时钟只依赖 `abs_art` 与 `atomic_sync`；
+//! `alloc::vec::Vec` 存到期表）。共享外壳与到期表支持传入 `A: AllocatorClone`
+//! （默认 `Global`；用 `ManualClock::new_in` / `with_instant_in` 指定），互斥用同仓库的
+//! [`atomic_sync`]（`no_std` 的 `SpinningMutexOwned`）而不是自己造锁。模拟时钟只依赖
+//! `abs_art` 与 `atomic_sync`；
 //! 运行时是否实质上依赖 std，与本 crate 无关——三个后端各自按需选用本 crate 即可。
 
 #![no_std]
+#![feature(allocator_ext)]
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 

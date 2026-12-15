@@ -1,7 +1,9 @@
 //! 手动时钟：共享的时刻状态 + 到期唤醒表。
 
-use alloc::{sync::Arc, vec::Vec};
-use core::{fmt, future::Future, marker::PhantomData, task::Waker, time::Duration};
+use alloc::{alloc::Global, sync::Arc, vec::Vec};
+use core::{
+    alloc::AllocatorClone, fmt, future::Future, marker::PhantomData, task::Waker, time::Duration,
+};
 
 use abs_art::{TrClock, TrInterval, TrMockClock};
 use atomic_sync::mutex::preemptive::SpinningMutexOwned;
@@ -76,13 +78,13 @@ pub trait ManualClockApi: abs_art::TrMockClock + Clone + Unpin + 'static {
 }
 
 /// 手动时钟的内部状态。
-struct Inner_<I: MockInstant> {
+struct Inner_<I: MockInstant, A: AllocatorClone> {
     /// 当前时刻（毫秒刻度）。
     now_millis: u64,
     /// 冻结标志：为真时驱动不自动推进。
     frozen: bool,
     /// 到期唤醒表：`(截止毫秒, waker)`。
-    timers: Vec<(u64, Waker)>,
+    timers: Vec<(u64, Waker), A>,
     /// 只是把时刻类型带进类型参数里（`fn() -> I` 保证不引入 Send/Sync 约束）。
     marker_: PhantomData<fn() -> I>,
 }
@@ -90,6 +92,10 @@ struct Inner_<I: MockInstant> {
 /// 手动时钟：毫秒刻度，`Arc<Mutex<_>>` 共享，可跨线程使用。
 ///
 /// 时刻类型默认为 [`MillisInstant`]，也可以换成自己实现的 [`MockInstant`]。
+///
+/// 分配器由 `A` 指定，默认 [`Global`]；它同时用于共享状态外壳（`Arc`）与到期表
+/// （`Vec`）。需要受控分配时用
+/// [`with_instant_in`](Self::with_instant_in) / [`new_in`](Self::new_in) 传入。
 ///
 /// # Examples
 ///
@@ -102,11 +108,11 @@ struct Inner_<I: MockInstant> {
 /// clock.advance_by(Duration::from_secs(3));
 /// assert_eq!(clock.now().as_millis(), 3_000);
 /// ```
-pub struct ManualClock<I: MockInstant = MillisInstant> {
-    inner_: Arc<SpinningMutexOwned<Inner_<I>>>,
+pub struct ManualClock<I: MockInstant = MillisInstant, A: AllocatorClone = Global> {
+    inner_: Arc<SpinningMutexOwned<Inner_<I, A>>, A>,
 }
 
-impl<I: MockInstant> Clone for ManualClock<I> {
+impl<I: MockInstant, A: AllocatorClone> Clone for ManualClock<I, A> {
     fn clone(&self) -> Self {
         Self {
             inner_: Arc::clone(&self.inner_),
@@ -114,13 +120,13 @@ impl<I: MockInstant> Clone for ManualClock<I> {
     }
 }
 
-impl<I: MockInstant> Default for ManualClock<I> {
+impl<I: MockInstant, A: AllocatorClone + Default> Default for ManualClock<I, A> {
     fn default() -> Self {
-        Self::with_instant()
+        Self::with_instant_in(A::default())
     }
 }
 
-impl<I: MockInstant> fmt::Debug for ManualClock<I> {
+impl<I: MockInstant, A: AllocatorClone> fmt::Debug for ManualClock<I, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.with_(|inner| {
             f.debug_struct("ManualClock")
@@ -143,20 +149,42 @@ impl ManualClock<MillisInstant> {
     }
 }
 
+impl<A: AllocatorClone> ManualClock<MillisInstant, A> {
+    /// 用给定的分配器造一个毫秒刻度（默认 `MillisInstant`）的手动时钟。
+    #[must_use]
+    pub fn new_in(alloc: A) -> Self {
+        Self::with_instant_in(alloc)
+    }
+}
+
 impl<I: MockInstant> ManualClock<I> {
     /// 造一个指定时刻类型的手动时钟。
     #[must_use]
     pub fn with_instant() -> Self {
+        Self::with_instant_in(Global)
+    }
+}
+
+impl<I: MockInstant, A: AllocatorClone> ManualClock<I, A> {
+    /// 用给定的时刻类型与分配器造一个手动时钟。
+    #[must_use]
+    pub fn with_instant_in(alloc: A) -> Self {
+        let timers_alloc = alloc.clone();
         Self {
-            inner_: Arc::new(SpinningMutexOwned::new_owned(Inner_ {
-                now_millis: 0,
-                frozen: false,
-                timers: Vec::new(),
-                marker_: PhantomData,
-            })),
+            inner_: Arc::new_in(
+                SpinningMutexOwned::new_owned(Inner_ {
+                    now_millis: 0,
+                    frozen: false,
+                    timers: Vec::new_in(timers_alloc),
+                    marker_: PhantomData,
+                }),
+                alloc,
+            ),
         }
     }
+}
 
+impl<I: MockInstant, A: AllocatorClone> ManualClock<I, A> {
     /// 在自旋锁保护的临界区里跑 `f`。
     ///
     /// 锁来自 `atomic_sync` 的 [`SpinningMutexOwned`]（`no_std`），而不是自造的锁：
@@ -164,7 +192,7 @@ impl<I: MockInstant> ManualClock<I> {
     ///
     /// 用闭包而不是返回守卫：`atomic_sync` 的守卫借用 `LockSession`，无法从本函数里
     /// 逃逸出去；顺带保证**唤醒 waker 一定发生在锁外**（调用方在 `with_` 返回后再唤醒）。
-    fn with_<R>(&self, f: impl FnOnce(&mut Inner_<I>) -> R) -> R {
+    fn with_<R>(&self, f: impl FnOnce(&mut Inner_<I, A>) -> R) -> R {
         let mut session = self.inner_.lock_session();
         // `wait()` 内部使用不可取消的令牌，`Err` 理论上不可达；这里用循环把 `Result`
         // 收敛掉——既不在库代码里 `unwrap`/`expect`，也不会 panic。
@@ -246,8 +274,12 @@ impl<I: MockInstant> ManualClock<I> {
 }
 
 /// 从唤醒表里摘掉所有 `deadline <= now` 的条目并返回它们的 waker。
-fn take_due_(timers: &mut Vec<(u64, Waker)>, now_millis: u64) -> Vec<Waker> {
-    let mut due = Vec::new();
+fn take_due_<A: AllocatorClone>(
+    timers: &mut Vec<(u64, Waker), A>,
+    now_millis: u64,
+) -> Vec<Waker, A> {
+    let alloc = timers.allocator().clone();
+    let mut due = Vec::new_in(alloc);
     let mut index = 0;
     while index < timers.len() {
         if timers[index].0 <= now_millis {
@@ -260,7 +292,7 @@ fn take_due_(timers: &mut Vec<(u64, Waker)>, now_millis: u64) -> Vec<Waker> {
     due
 }
 
-impl<I: MockInstant> TrClock for ManualClock<I> {
+impl<I: MockInstant, A: AllocatorClone> TrClock for ManualClock<I, A> {
     type Instant = I;
 
     fn now(&self) -> Self::Instant {
@@ -268,13 +300,13 @@ impl<I: MockInstant> TrClock for ManualClock<I> {
     }
 }
 
-impl<I: MockInstant> TrMockClock for ManualClock<I> {
+impl<I: MockInstant, A: AllocatorClone + 'static> TrMockClock for ManualClock<I, A> {
     type Advance<'a>
-        = MockAdvance<ManualClock<I>>
+        = MockAdvance<ManualClock<I, A>>
     where
         Self: 'a;
     type AdvanceUntil<'a>
-        = MockAdvance<ManualClock<I>>
+        = MockAdvance<ManualClock<I, A>>
     where
         Self: 'a;
 
@@ -299,9 +331,9 @@ impl<I: MockInstant> TrMockClock for ManualClock<I> {
     }
 }
 
-impl<I: MockInstant> ManualClockApi for ManualClock<I> {
-    type Delay = MockDelay<I>;
-    type Interval = MockInterval<I>;
+impl<I: MockInstant, A: AllocatorClone + 'static> ManualClockApi for ManualClock<I, A> {
+    type Delay = MockDelay<I, A>;
+    type Interval = MockInterval<I, A>;
 
     fn next_deadline(&self) -> Option<Self::Instant> {
         let now = self.now_millis_();
@@ -355,8 +387,12 @@ impl<I: MockInstant> ManualClockApi for ManualClock<I> {
 mod tests {
     //! [`ManualClock`] 的推进与唤醒语义。
 
-    use alloc::task::Wake;
-    use core::time::Duration;
+    use alloc::{alloc::Global, task::Wake};
+    use core::{
+        alloc::{AllocError, Allocator, AllocatorClone, Layout},
+        ptr::NonNull,
+        time::Duration,
+    };
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -365,7 +401,7 @@ mod tests {
     use abs_art::TrClock;
 
     use super::{ManualClock, ManualClockApi};
-    use crate::instant::MockInstant;
+    use crate::instant::{MillisInstant, MockInstant};
 
     /// 只数唤醒次数的 waker。
     struct Counter_(Arc<AtomicUsize>);
@@ -375,6 +411,40 @@ mod tests {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
     }
+
+    /// 转发给 `Global` 并统计 `allocate` 次数的测试分配器；克隆共享同一计数。
+    #[derive(Clone)]
+    struct CountingAlloc_(Arc<AtomicUsize>);
+
+    impl CountingAlloc_ {
+        /// 造一个计数为 0 的分配器。
+        fn new_() -> Self {
+            Self(Arc::new(AtomicUsize::new(0)))
+        }
+
+        /// 读取累计分配次数。
+        fn count_(&self) -> usize {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    // SAFETY：所有分配都转发给 `Global`，只额外记录计数；`CountingAlloc_` 不保存
+    // 任何需要维持生命周期的状态，分配块可由任意克隆（同样转发到 `Global`）释放。
+    unsafe impl Allocator for CountingAlloc_ {
+        fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Global.allocate(layout)
+        }
+
+        unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+            // SAFETY：调用方保证 `ptr`/`layout` 来自本分配器（实际是 `Global`）的分配。
+            unsafe { Global.deallocate(ptr, layout) }
+        }
+    }
+
+    // SAFETY：克隆共享同一份计数器并同样把所有操作转发给 `Global`，克隆与原件的
+    // 分配器等价：任一克隆分配的块可由任一克隆释放，计数器的共享不会失效分配块。
+    unsafe impl AllocatorClone for CountingAlloc_ {}
 
     /// 目的：验证 `advance_to_next` 推进到下一个到期时刻，并且**只在**到期后唤醒。
     ///
@@ -550,5 +620,31 @@ mod tests {
         );
 
         assert_eq!(clock.next_deadline().map(|i| i.as_millis()), Some(100));
+    }
+
+    /// 目的：验证 `ManualClock` 的共享外壳与到期表都走传入的 `A: AllocatorClone`。
+    ///
+    /// 手段：用计数分配器 `new_in` 构造时钟，再登记足够多的 waker 触发 `Vec` 扩容。
+    ///
+    /// 判断：构造后计数至少为 1（`Arc` 外壳分配）；登记后计数严格增长（`Vec` 扩容
+    /// 也使用同一个分配器），而不是绕过它走全局分配器。
+    #[test]
+    fn allocations_go_through_the_provided_allocator_() {
+        let alloc = CountingAlloc_::new_();
+        let clock = ManualClock::<MillisInstant, _>::new_in(alloc.clone());
+        let after_construct = alloc.count_();
+        assert!(
+            after_construct >= 1,
+            "构造 ManualClock 应当通过 A 分配共享状态外壳"
+        );
+
+        for index in 0..64u64 {
+            clock.register_(1_000 + index, core::task::Waker::noop().clone());
+        }
+
+        assert!(
+            alloc.count_() > after_construct,
+            "到期表扩容应当使用传入的 A，而不是 Global"
+        );
     }
 }

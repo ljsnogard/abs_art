@@ -1,6 +1,8 @@
 //! 手动时钟上的 delay 与周期源。
 
+use alloc::alloc::Global;
 use core::{
+    alloc::AllocatorClone,
     future::Future,
     pin::Pin,
     task::{Context, Poll, Waker},
@@ -14,18 +16,18 @@ use crate::{clock::ManualClock, instant::MockInstant};
 ///
 /// 首次 poll 时把 waker 登记进时钟的到期表；时钟被推进到截止时刻后由时钟唤醒。
 /// 重复 poll 只在 waker 变化时重新登记（避免到期表无限增长）。
-pub struct MockDelay<I: MockInstant> {
+pub struct MockDelay<I: MockInstant, A: AllocatorClone = Global> {
     /// 时钟句柄。
-    clock_: ManualClock<I>,
+    clock_: ManualClock<I, A>,
     /// 截止时刻（毫秒刻度）。
     deadline_millis_: u64,
     /// 上次登记的 waker。
     registered_: Option<Waker>,
 }
 
-impl<I: MockInstant> MockDelay<I> {
+impl<I: MockInstant, A: AllocatorClone> MockDelay<I, A> {
     /// 后端起构造：由 [`crate::ManualClockApi::sleep`] 调用。
-    pub(crate) fn new_(clock: ManualClock<I>, deadline_millis: u64) -> Self {
+    pub(crate) fn new_(clock: ManualClock<I, A>, deadline_millis: u64) -> Self {
         Self {
             clock_: clock,
             deadline_millis_: deadline_millis,
@@ -40,7 +42,7 @@ impl<I: MockInstant> MockDelay<I> {
     }
 }
 
-impl<I: MockInstant> Future for MockDelay<I> {
+impl<I: MockInstant, A: AllocatorClone> Future for MockDelay<I, A> {
     type Output = ();
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
@@ -70,9 +72,9 @@ impl<I: MockInstant> Future for MockDelay<I> {
 ///
 /// 与三个后端的契约一致：**首次 tick 立即完成**，此后按构造时刻相位对齐；
 /// 落后多个周期时**跳过**已错过的时刻，下一次 tick 取严格晚于当前时刻的下一个对齐点。
-pub struct MockInterval<I: MockInstant> {
+pub struct MockInterval<I: MockInstant, A: AllocatorClone = Global> {
     /// 时钟句柄。
-    clock_: ManualClock<I>,
+    clock_: ManualClock<I, A>,
     /// 周期起点（构造时刻，毫秒刻度）。
     start_millis_: u64,
     /// 周期（毫秒）。
@@ -81,9 +83,9 @@ pub struct MockInterval<I: MockInstant> {
     first_: bool,
 }
 
-impl<I: MockInstant> MockInterval<I> {
+impl<I: MockInstant, A: AllocatorClone> MockInterval<I, A> {
     /// 后端起构造：由 [`crate::ManualClockApi::interval`] 调用。
-    pub(crate) fn new_(clock: ManualClock<I>, period_millis: u64) -> Self {
+    pub(crate) fn new_(clock: ManualClock<I, A>, period_millis: u64) -> Self {
         let start = clock.now_millis_();
         Self {
             clock_: clock,
@@ -100,9 +102,9 @@ impl<I: MockInstant> MockInterval<I> {
     }
 }
 
-impl<I: MockInstant> TrInterval for MockInterval<I> {
+impl<I: MockInstant, A: AllocatorClone> TrInterval for MockInterval<I, A> {
     type Tick<'a>
-        = MockDelay<I>
+        = MockDelay<I, A>
     where
         Self: 'a;
 
