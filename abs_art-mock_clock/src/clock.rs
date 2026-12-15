@@ -66,7 +66,8 @@ pub trait ManualClockApi: abs_art::TrMockClock + Clone + Unpin + 'static {
     /// 造一个睡 `duration` 的 delay future。
     fn sleep(&self, duration: Duration) -> Self::Delay;
 
-    /// 造一个周期为 `period` 的周期源（首次 tick 立即完成，与各后端契约一致）。
+    /// 造一个周期为 `period` 的周期源（首次 tick 立即完成、按起点相位对齐、
+    /// 落后时跳过已错过的时刻，与各后端契约一致）。
     ///
     /// # Panics
     ///

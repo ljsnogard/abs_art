@@ -68,24 +68,28 @@ impl<I: MockInstant> Future for MockDelay<I> {
 
 /// 手动时钟上的周期源（即 [`crate::ManualClockApi::Interval`]）。
 ///
-/// 与三个后端的契约一致：**首次 tick 立即完成**，此后每 `period` 一次。
+/// 与三个后端的契约一致：**首次 tick 立即完成**，此后按构造时刻相位对齐；
+/// 落后多个周期时**跳过**已错过的时刻，下一次 tick 取严格晚于当前时刻的下一个对齐点。
 pub struct MockInterval<I: MockInstant> {
     /// 时钟句柄。
     clock_: ManualClock<I>,
-    /// 下一次 tick 的截止时刻（毫秒刻度）。
-    next_millis_: u64,
+    /// 周期起点（构造时刻，毫秒刻度）。
+    start_millis_: u64,
     /// 周期（毫秒）。
     period_millis_: u64,
+    /// 是否还没交付首次 tick。
+    first_: bool,
 }
 
 impl<I: MockInstant> MockInterval<I> {
     /// 后端起构造：由 [`crate::ManualClockApi::interval`] 调用。
     pub(crate) fn new_(clock: ManualClock<I>, period_millis: u64) -> Self {
-        let next = clock.now_millis_();
+        let start = clock.now_millis_();
         Self {
             clock_: clock,
-            next_millis_: next,
+            start_millis_: start,
             period_millis_: period_millis,
+            first_: true,
         }
     }
 
@@ -103,9 +107,21 @@ impl<I: MockInstant> TrInterval for MockInterval<I> {
         Self: 'a;
 
     fn tick(&mut self) -> Self::Tick<'_> {
-        let tick = MockDelay::new_(self.clock_.clone(), self.next_millis_);
-        self.next_millis_ = self.next_millis_.saturating_add(self.period_millis_);
-        tick
+        if self.first_ {
+            self.first_ = false;
+            return MockDelay::new_(self.clock_.clone(), self.start_millis_);
+        }
+        // 亚毫秒周期在毫秒刻度下被截断为 0：保留既有的立即 tick 行为，避免除零。
+        if self.period_millis_ == 0 {
+            return MockDelay::new_(self.clock_.clone(), self.start_millis_);
+        }
+        let now = self.clock_.now_millis_();
+        let elapsed = now.saturating_sub(self.start_millis_);
+        let periods = (elapsed / self.period_millis_).saturating_add(1);
+        let deadline = self
+            .start_millis_
+            .saturating_add(periods.saturating_mul(self.period_millis_));
+        MockDelay::new_(self.clock_.clone(), deadline)
     }
 }
 
@@ -211,6 +227,58 @@ mod tests {
     fn zero_period_panics() {
         let clock = ManualClock::new();
         let _ = clock.interval(Duration::ZERO);
+    }
+
+    /// 目的：验证周期源落后多个周期时跳过已错过的时刻，不连续补齐。
+    ///
+    /// 手段：构造 100ms 周期，首次 tick 立即完成；把时钟一次推进到 500ms，
+    /// 然后请求下一次 tick，再分别推进 99ms 与 1ms。
+    ///
+    /// 判断：500ms 时下一次 tick 应为 `Pending`（下一次对齐时刻是 600ms），
+    /// 599ms 仍 `Pending`，600ms 才 `Ready`；随后下一轮对齐在 700ms。
+    ///
+    /// Purpose: verify that an interval skips missed ticks after falling behind
+    /// instead of bursting them out.
+    ///
+    /// Method: create a 100ms interval, consume the immediate first tick,
+    /// advance the clock to 500ms, then request the next tick and advance by
+    /// 99ms and 1ms in turn.
+    ///
+    /// Criteria: the tick must be `Pending` at 500ms (next aligned instant is
+    /// 600ms), still `Pending` at 599ms, and `Ready` at 600ms; the following
+    /// tick is aligned to 700ms.
+    #[test]
+    fn interval_skips_missed_ticks_after_overshoot_() {
+        let clock = ManualClock::new();
+        let mut interval = clock.interval(Duration::from_millis(100));
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        {
+            let mut first = pin!(interval.tick());
+            assert!(matches!(first.as_mut().poll(&mut cx), Poll::Ready(())));
+        }
+
+        clock.advance_by(Duration::from_millis(500));
+
+        {
+            let mut second = pin!(interval.tick());
+            assert!(
+                matches!(second.as_mut().poll(&mut cx), Poll::Pending),
+                "500ms 时下一次 tick 停在 600ms，不应立即补齐错过的周期"
+            );
+            clock.advance_by(Duration::from_millis(99));
+            assert!(matches!(second.as_mut().poll(&mut cx), Poll::Pending));
+            clock.advance_by(Duration::from_millis(1));
+            assert!(matches!(second.as_mut().poll(&mut cx), Poll::Ready(())));
+        }
+
+        {
+            let mut third = pin!(interval.tick());
+            assert!(matches!(third.as_mut().poll(&mut cx), Poll::Pending));
+            clock.advance_by(Duration::from_millis(100));
+            assert!(matches!(third.as_mut().poll(&mut cx), Poll::Ready(())));
+        }
     }
 
     /// 目的：验证「时钟在 delay 判断未到期之后、登记 waker 之前被推进」时，

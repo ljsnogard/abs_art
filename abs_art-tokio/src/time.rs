@@ -130,7 +130,7 @@ where
 ///
 /// tokio 的 `interval` 缺省是 `MissedTickBehavior::Burst`（落后时把错过的时刻连续
 /// 补出来）；这里显式取 `Skip`，与 compio 的相位对齐语义一致。契约只要求
-/// 「锚定 + 首次立即」，落后行为属于各后端可自行选择的部分，见 `abs_art::time` 文档。
+/// 「锚定 + 首次立即 + 落后时跳过」，见 `abs_art::time` 模块文档的第 4 条契约。
 fn tokio_interval_(period: Duration) -> Interval {
     let mut inner_ = tokio::time::interval(period);
     inner_.set_missed_tick_behavior(MissedTickBehavior::Skip);
