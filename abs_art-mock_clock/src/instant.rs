@@ -28,8 +28,11 @@ use core::{
 /// assert_eq!(b - a, Duration::from_millis(500));
 /// assert_eq!(b.as_millis(), 1_500);
 /// ```
-pub trait MockInstant:
-    Copy + Ord + Add<Duration, Output = Self> + Sub<Self, Output = Duration> + 'static
+pub trait MockInstant
+where
+    Self: 'static + Copy + Ord
+        + Add<Duration, Output = Self>
+        + Sub<Self, Output = Duration>,
 {
     /// 从毫秒刻度构造时刻。
     fn from_millis(millis: u64) -> Self;
