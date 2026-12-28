@@ -28,6 +28,10 @@
 - [#6](https://github.com/ljsnogard/abs_art/issues/6) mock_clock 的 Arc/Vec 支持传入
   `A: AllocatorClone` —— **已实现**（PR #7，同时覆盖 `MockAdvance` 与
   `Supervisor` 的 `Box`，并支持借用型分配器）。
+- [#10](https://github.com/ljsnogard/abs_art/issues/10) compio 的
+  `block_on_advancing` 在有任务推进时仍会提前推进虚拟时间 —— **已修复**
+  （`mock-clock` 下补唤醒登记，tick 同时看本轮唤醒与跑完剩余任务；回归测试
+  `productive_draining_round_does_not_advance_virtual_time`）。
 
 ---
 

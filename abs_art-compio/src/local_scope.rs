@@ -152,11 +152,16 @@ impl TrLocalScope for LocalScope {
     /// 队列随作用域（以及它所钉住的运行时）存活，**不随任务句柄存活**——因此
     /// [`TrJoinHandle::detach`](abs_art::TrJoinHandle::detach) 之后任务仍会被运行时
     /// 持续驱动，直到它自己结束。
+    ///
+    /// `mock-clock` 下任务会被 [`mock_wake_::Tracked_`] 包一层，以便把「执行器还有活」
+    /// 折算给 `block_on_advancing` 的 tick 钩子（见 [`WOKE_`]）。
     fn spawn_local<F>(&self, future: F) -> Self::Handle<F::Output>
     where
         F: Future + 'static,
         <F as Future>::Output: 'static,
     {
+        #[cfg(feature = "mock-clock")]
+        let future = mock_wake_::Tracked_::new_(future, WOKE_.with(std::sync::Arc::clone));
         self.rt_.spawn(future).into()
     }
 
@@ -467,13 +472,32 @@ mod tests {
     }
 }
 
+// compio 的 `Runtime::run()` 只回答「运行结束之后队列里是否还剩任务」，**不回答
+// 「本轮有没有跑到任务」**：一轮里确实跑了任务、但恰好把队列跑空时它返回 `false`。
+// `Supervisor` 的 tick 钩子问的却是「执行器还有活吗」（连续两轮 `false` 才推进虚拟
+// 时间），只看 `run()` 的返回值会把「本轮有进展」误判成空闲，于是握手 / 事件链还
+// 在推进时虚拟时间就被拨到下一个定时器期限（`smux_v1` 的
+// `idle_channel_times_out_compio_` 正是这么被误判超时的）。
+//
+// 因此这里照 `abs_art-tokio` 的做法补一份**唤醒登记**：`mock-clock` 下经
+// [`spawn_local`](abs_art::TrLocalScope::spawn_local) 投递的任务都被
+// [`mock_wake_::Tracked_`] 包一层，任务注册出去的 waker 被调用（= 有任务被唤醒、
+// 执行器还有活）时置位这个标志；tick 钩子把「本轮有唤醒」与「跑完还剩任务」一起
+// 作为「有活」的回答。
+#[cfg(feature = "mock-clock")]
+std::thread_local! {
+    /// `mock-clock` 下的唤醒登记；初值 `true`，让第一轮先把执行器跑一遍。
+    static WOKE_: std::sync::Arc<std::sync::atomic::AtomicBool> =
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+}
+
 #[cfg(feature = "mock-clock")]
 impl LocalScope {
     /// 用**手动时钟**驱动本作用域：队列照常被驱动，而时间由测试自己推进。
     ///
-    /// compio 的执行器就在本作用域钉住的运行时里，因此 tick 钩子直接用它自己的
-    /// [`compio::runtime::Runtime::run`]（返回「队列里是否还有任务」）——这正是
-    /// 「空闲即推进」的判据。
+    /// tick 钩子同时看两件事：`Runtime::run()` 跑完后队列里是否还有就绪任务，以及
+    /// 自上一轮以来是否有本地任务被唤醒（[`WOKE_`]）。只看前者会漏掉「本轮跑了任务、
+    /// 队列恰好跑空、下一环由这次唤醒触发」的情形，那是「有活」而不是「空闲」。
     ///
     /// # Panics
     ///
@@ -485,13 +509,102 @@ impl LocalScope {
     {
         let rt = self.rt_.clone();
         let ticker = self.rt_.clone();
-        // 「有活」= 上一轮之后有任务被唤醒（唤醒登记）**或** 队列里还有就绪任务。
-        // 只取后者会漏掉「跑完最后一个任务、它唤醒的下一环才入队」这一瞬间。
+        // tick 钩子 = 驱动一轮执行器，并回答「本轮有没有活」：
+        // 1. `ticker.run()` 把就绪任务跑掉，返回**跑完之后**是否还剩任务；
+        // 2. 在它之后取唤醒登记——这样「跑之前就被唤醒」与「跑的过程中被唤醒」都会
+        //    算进本轮，只有两者皆无且队列跑空才算空闲。
+        let woke = WOKE_.with(std::sync::Arc::clone);
+        woke.store(true, std::sync::atomic::Ordering::SeqCst);
+        let tick_woke = std::sync::Arc::clone(&woke);
         rt.block_on(abs_art_mock_clock::Supervisor::new(
             body,
             clock.clone(),
-            move || ticker.run(),
+            move || {
+                let remaining = ticker.run();
+                let woke_now = tick_woke.swap(false, std::sync::atomic::Ordering::SeqCst);
+                woke_now || remaining
+            },
         ))
+    }
+}
+
+#[cfg(feature = "mock-clock")]
+mod mock_wake_ {
+    use core::{
+        future::Future,
+        pin::Pin,
+        sync::atomic::{AtomicBool, Ordering},
+        task::{Context, Poll, Waker},
+    };
+    use std::{
+        boxed::Box,
+        sync::{Arc, Mutex},
+        task::Wake,
+    };
+
+    /// 记录唤醒的包装 future（`inner_` 用 `Pin<Box<_>>` 以免除 `unsafe` 投影）。
+    pub(super) struct Tracked_<F> {
+        /// 被包装的任务。
+        inner_: Pin<Box<F>>,
+        /// 记录 waker 的共享状态（**构造时分配一次**）。
+        rec_: Arc<RecState_>,
+    }
+
+    impl<F> Tracked_<F> {
+        /// 用任务本体与唤醒登记构造包装。
+        ///
+        /// 投递本身就是「有活」（任务刚入队、尚未被 poll），因此这里也先置位一次。
+        pub(super) fn new_(inner: F, flag_: Arc<AtomicBool>) -> Self {
+            flag_.store(true, Ordering::SeqCst);
+            Self {
+                inner_: Box::pin(inner),
+                rec_: Arc::new(RecState_ {
+                    flag_,
+                    inner_: Mutex::new(Option::None),
+                }),
+            }
+        }
+    }
+
+    /// 记录并转发的 waker 状态。
+    ///
+    /// 它在任务**构造时**分配一次，之后每次 poll 只克隆 `Arc`（不触碰堆）。
+    struct RecState_ {
+        /// 共享的唤醒登记。
+        flag_: Arc<AtomicBool>,
+        /// 最近一次 poll 交进来的真实 waker。
+        inner_: Mutex<Option<Waker>>,
+    }
+
+    impl Wake for RecState_ {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.flag_.store(true, Ordering::SeqCst);
+            // 先取出再调用：不要持着锁进入别人的 waker。
+            let waker = self.inner_.lock().ok().and_then(|guard| guard.clone());
+            if let Some(waker) = waker {
+                waker.wake_by_ref();
+            }
+        }
+    }
+
+    impl<F: Future> Future for Tracked_<F> {
+        type Output = F::Output;
+
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+            // 两个字段都是 `Unpin`（`Pin<Box<_>>` 与 `Arc<_>`），因此 `Tracked_` 自动
+            // `Unpin`，这里无需 `unsafe` 投影。
+            let this = self.get_mut();
+            if let Ok(mut guard) = this.rec_.inner_.lock() {
+                *guard = Option::Some(cx.waker().clone());
+            }
+            let waker = Waker::from(Arc::clone(&this.rec_));
+            let mut recorded_cx = Context::from_waker(&waker);
+            this.inner_.as_mut().poll(&mut recorded_cx)
+        }
     }
 }
 
@@ -499,7 +612,11 @@ impl LocalScope {
 mod mock_clock_tests_ {
     //! compio 后端接上手动时钟之后的虚拟时间行为。
 
-    use std::time::Duration;
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+        time::Duration,
+    };
 
     use abs_art::{TrClock, TrDelay, TrJoinHandle, TrLocalScope};
     use abs_art_mock_clock::{ManualClock, ManualTime, MockInstant};
@@ -588,6 +705,58 @@ mod mock_clock_tests_ {
         .await;
     }
 
+    /// 主体与本地任务之间的最小唤醒闸门（驱动测试用）。
+    ///
+    /// `signal_` 置位并唤醒等待者；`wait_` 在 `ready_` 被消费之前保持 `Pending`。
+    #[derive(Clone)]
+    struct Signal_ {
+        inner_: Rc<RefCell<SignalInner_>>,
+    }
+
+    /// [`Signal_`] 的共享状态。
+    struct SignalInner_ {
+        ready_: bool,
+        waker_: Option<core::task::Waker>,
+    }
+
+    impl Signal_ {
+        fn new_() -> Self {
+            Self {
+                inner_: Rc::new(RefCell::new(SignalInner_ {
+                    ready_: false,
+                    waker_: Option::None,
+                })),
+            }
+        }
+
+        /// 置位并唤醒等待者（若有）；没有等待者时由之后的 `wait_` 直接消费。
+        fn signal_(&self) {
+            let waker = {
+                let mut inner = self.inner_.borrow_mut();
+                inner.ready_ = true;
+                inner.waker_.take()
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
+
+        /// 等一次 `signal_`；每次成功返回会消费掉这次置位。
+        async fn wait_(&self) {
+            core::future::poll_fn(|cx| {
+                let mut inner = self.inner_.borrow_mut();
+                if inner.ready_ {
+                    inner.ready_ = false;
+                    core::task::Poll::Ready(())
+                } else {
+                    inner.waker_ = Option::Some(cx.waker().clone());
+                    core::task::Poll::Pending
+                }
+            })
+            .await;
+        }
+    }
+
     /// 目标契约：**执行器还有活时不得消耗虚拟时间**。
     ///
     /// - 手段：放一个「每轮自唤醒」的本地任务（执行器因此始终有就绪工作），再让主体
@@ -640,4 +809,60 @@ mod mock_clock_tests_ {
             "执行器有活时不该消耗虚拟时间"
         );
     }
+    /// 测试目标：**「本轮跑了任务、队列恰好跑空」不得被当成空闲**而推进虚拟时间。
+    /// Test target: a productive round which drains the local queue must not be treated
+    /// as idle for virtual-time advancement.
+    ///
+    /// - 手段 / Approach：主体每轮用 [`Signal_`] 唤醒一个循环等待的本地任务，再
+    ///   `yield_once_` 让出；另放一个虚拟 1 小时的定时任务，让时钟有可推进的目标。
+    /// - 判断 / Expect：4 轮之间虚拟时刻的推进量必须是 0，且循环任务确实被唤醒并
+    ///   执行了 4 次（旧实现会在两轮内把时钟直接推进到 3600000ms）。
+    #[test]
+    fn productive_draining_round_does_not_advance_virtual_time() {
+        let rt = compio::runtime::Runtime::new().expect("建 compio 运行时");
+        let (scope, value) = rt.block_on(async {
+            let value = crate::current();
+            let scope = value.local_scope();
+            (scope, value)
+        });
+        let clock = ManualClock::new();
+        let timed = ManualTime::new(value, clock.clone());
+        let scope_spawn = scope.clone();
+        let task_timed = timed.clone();
+        let (start, end, ran) = scope.block_on_advancing(&clock, async move {
+            // 定时任务：给时钟一个可推进的目标（若被误推进会直接跳到 1 小时后）。
+            scope_spawn
+                .spawn_local(async move {
+                    task_timed.delay(Duration::from_secs(3_600u64)).await;
+                })
+                .detach();
+            let signal = Signal_::new_();
+            let task_signal = signal.clone();
+            let counter = Rc::new(Cell::new(0u32));
+            let task_counter = Rc::clone(&counter);
+            scope_spawn
+                .spawn_local(async move {
+                    loop {
+                        task_signal.wait_().await;
+                        task_counter.set(task_counter.get() + 1u32);
+                    }
+                })
+                .detach();
+            let start = timed.now();
+            for _ in 0..4 {
+                signal.signal_();
+                // 让出一轮：唤醒登记 → 本轮 tick 会跑掉循环任务并把队列跑空。
+                yield_once_().await;
+            }
+            let end = timed.now();
+            (start, end, counter.get())
+        });
+        assert_eq!(ran, 4u32, "循环任务应当每轮都被唤醒并执行一次");
+        assert_eq!(
+            (end - start).as_millis(),
+            0u128,
+            "本轮有任务被唤醒并跑空时，不得把它当成空闲而推进虚拟时间"
+        );
+    }
+
 }
